@@ -36,6 +36,7 @@
       :onOccupy="occupy"
       :onClaim="claim"
       :onWithdraw="withdraw"
+      :canOccupy="canOccupy"
       :canClaim="isOwner"
       :canWithdraw="isOwner"
     />
@@ -50,6 +51,7 @@ import { connectWallet, walletState } from "../contracts/wallet";
 import { getContracts, getDeployment, hasDeployment } from "../contracts/contracts";
 import { formatWeb3Error } from "../contracts/formatError";
 import { emitFx } from "../fx/bus";
+import { syncEvent } from "../api/backend";
 
 const props = defineProps({
   id: { type: [String, Number], required: true }
@@ -71,6 +73,35 @@ const ratePerSec = ref(0n);
 const snapshotMs = ref(0);
 const nowMs = ref(Date.now());
 const chainNowSecSnapshot = ref(0n);
+
+const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+
+async function syncEventsToBackend(payloads) {
+  if (!payloads?.length) return;
+  const results = await Promise.allSettled(payloads.map((p) => syncEvent(p)));
+  const rejected = results.filter((r) => r.status === "rejected");
+  if (rejected.length) {
+    // 不影响链上交易，但至少让开发者能看到失败原因
+    console.warn("[syncEventsToBackend] failed:", rejected[0]?.reason);
+  }
+}
+
+function extractMineManagerEvents(mineManager, receipt) {
+  const events = [];
+  if (!mineManager || !receipt?.logs) return events;
+
+  const mmAddr = String(mineManager.target || "").toLowerCase();
+  for (const log of receipt.logs) {
+    try {
+      if (mmAddr && String(log.address || "").toLowerCase() !== mmAddr) continue;
+      const parsed = mineManager.interface.parseLog(log);
+      events.push({ name: parsed.name, args: parsed.args });
+    } catch {
+      // ignore non-matching logs
+    }
+  }
+  return events;
+}
 
 let timer = null;
 let tickTimer = null;
@@ -166,6 +197,8 @@ const isOwner = computed(() => {
   if (!owner || !viewer) return false;
   return owner.toLowerCase() === viewer.toLowerCase();
 });
+
+const canOccupy = computed(() => !isOwner.value);
 
 const pendingLabel = computed(() => {
   if (!isOwner.value) return "仅矿点拥有者可见";
@@ -303,6 +336,17 @@ async function occupy(valueWei) {
     }
 
     const prevOwner = mine.value.currentOwner;
+    const hadPrevOwner = !!prevOwner && String(prevOwner).toLowerCase() !== ZERO_ADDR;
+
+    let contestedRewardWei = 0n;
+    if (hadPrevOwner) {
+      try {
+        // 争夺会先给 prevOwner 结算并铸造奖励；这里用 view 函数预估本次 reward
+        contestedRewardWei = BigInt(await mineManager.pendingReward(mineId));
+      } catch {
+        contestedRewardWei = 0n;
+      }
+    }
 
     let gasLimit = 450000n;
     try {
@@ -313,7 +357,58 @@ async function occupy(valueWei) {
     }
 
     const tx = await mineManager.occupyMine(mineId, { value: valueWei, gasLimit });
-    await tx.wait();
+    const receipt = await tx.wait();
+
+    try {
+      const txHash = receipt?.hash || receipt?.transactionHash || tx?.hash;
+      const mmEvents = extractMineManagerEvents(mineManager, receipt);
+      const payloads = [];
+
+      for (const ev of mmEvents) {
+        if (ev.name === "MineOccupied") {
+          const owner = String(ev.args?.owner || walletState.address || "");
+          const stake = ev.args?.stake ?? valueWei;
+          payloads.push({
+            tx_hash: txHash,
+            event_type: "MineOccupied",
+            mine_id: mineId,
+            actor: owner,
+            owner,
+            amount_wei: stake != null ? stake.toString() : null
+          });
+        }
+
+        if (ev.name === "MineContested") {
+          const prev = String(ev.args?.prevOwner || prevOwner || "");
+          const next = String(ev.args?.newOwner || walletState.address || "");
+          const newStake = ev.args?.newStake ?? valueWei;
+          payloads.push({
+            tx_hash: txHash,
+            event_type: "MineContested",
+            mine_id: mineId,
+            actor: prev,
+            owner: next,
+            amount_wei: newStake != null ? newStake.toString() : null
+          });
+
+          // 单独记录争夺时给 prevOwner 铸造的收益，用于排行榜/收益统计
+          if (contestedRewardWei > 0n && prev && String(prev).toLowerCase() !== ZERO_ADDR) {
+            payloads.push({
+              tx_hash: txHash,
+              event_type: "MineContestedReward",
+              mine_id: mineId,
+              actor: next,
+              owner: prev,
+              amount_wei: contestedRewardWei.toString()
+            });
+          }
+        }
+      }
+
+      await syncEventsToBackend(payloads);
+    } catch {
+      // 同步失败不影响链上交易；前端稍后仍可继续游戏
+    }
 
     const viewer = walletState.address;
     const prev = prevOwner ? String(prevOwner).toLowerCase() : "";
@@ -364,7 +459,30 @@ async function claim() {
     }
 
     const tx = await mineManager.claim(mineId, { gasLimit });
-    await tx.wait();
+    const receipt = await tx.wait();
+
+    try {
+      const txHash = receipt?.hash || receipt?.transactionHash || tx?.hash;
+      const mmEvents = extractMineManagerEvents(mineManager, receipt);
+      const payloads = [];
+      for (const ev of mmEvents) {
+        if (ev.name === "Claimed") {
+          const owner = String(ev.args?.owner || walletState.address || "");
+          const amount = ev.args?.amount ?? 0n;
+          payloads.push({
+            tx_hash: txHash,
+            event_type: "Claimed",
+            mine_id: mineId,
+            actor: owner,
+            owner,
+            amount_wei: amount != null ? amount.toString() : null
+          });
+        }
+      }
+      await syncEventsToBackend(payloads);
+    } catch {
+      // ignore
+    }
 
     emitFx({ type: "claim-success", mineId, intensity: 0.85 });
   } finally {
@@ -406,7 +524,30 @@ async function withdraw() {
     }
 
     const tx = await mineManager.withdraw(mineId, { gasLimit });
-    await tx.wait();
+    const receipt = await tx.wait();
+
+    try {
+      const txHash = receipt?.hash || receipt?.transactionHash || tx?.hash;
+      const mmEvents = extractMineManagerEvents(mineManager, receipt);
+      const payloads = [];
+      for (const ev of mmEvents) {
+        if (ev.name === "Withdrawn") {
+          const owner = String(ev.args?.owner || walletState.address || "");
+          const rewardMinted = ev.args?.rewardMinted ?? 0n;
+          payloads.push({
+            tx_hash: txHash,
+            event_type: "Withdrawn",
+            mine_id: mineId,
+            actor: owner,
+            owner,
+            amount_wei: rewardMinted != null ? rewardMinted.toString() : null
+          });
+        }
+      }
+      await syncEventsToBackend(payloads);
+    } catch {
+      // ignore
+    }
   } finally {
     actionInFlight.value = false;
     walletState.txBusy = false;

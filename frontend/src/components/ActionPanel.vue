@@ -14,9 +14,13 @@
     </div>
 
     <div class="actions">
-      <button class="btn primary" @click="onOccupy" :disabled="busy">占领 / 争夺</button>
+      <button class="btn primary" @click="onOccupy" :disabled="busy || !props.canOccupy">占领 / 争夺</button>
       <button class="btn" @click="onClaim" :disabled="busy || !props.canClaim">领取</button>
       <button class="btn danger" @click="onWithdraw" :disabled="busy || !props.canWithdraw">撤出</button>
+    </div>
+
+    <div class="small" v-if="!props.canOccupy" style="margin-top: 8px;">
+      你已经是该矿点的拥有者，无需占领/争夺
     </div>
 
     <div class="small" v-if="!props.canClaim || !props.canWithdraw" style="margin-top: 8px;">
@@ -40,6 +44,7 @@ const props = defineProps({
   onOccupy: { type: Function, required: true },
   onClaim: { type: Function, required: true },
   onWithdraw: { type: Function, required: true },
+  canOccupy: { type: Boolean, default: true },
   canClaim: { type: Boolean, default: true },
   canWithdraw: { type: Boolean, default: true }
 });

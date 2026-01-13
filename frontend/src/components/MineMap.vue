@@ -30,6 +30,11 @@ function onMineClick(evt) {
       v-for="i in 16"
       :key="i"
       class="tile"
+      :class="
+        !mineById.get(i - 1)?.owner || mineById.get(i - 1)?.owner === '0x0000000000000000000000000000000000000000'
+          ? 'idle'
+          : 'occupied'
+      "
       :to="`/mine/${i - 1}`"
       @click="onMineClick"
     >

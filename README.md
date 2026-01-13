@@ -51,11 +51,22 @@ uvicorn app.main:app --reload --port 8000
 CREATE DATABASE onchain_mining_conquest CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
-如需自定义连接（推荐显式配置账号密码），启动前设置环境变量：
+强烈建议创建专用 MySQL 用户用于应用连接（不要用 `root`，在 Ubuntu/Debian 上常见 `root` 为 `auth_socket`，会导致 1698 拒绝连接）：
+
+```sql
+-- 进入 MySQL：sudo mysql
+CREATE USER 'omc'@'localhost' IDENTIFIED BY '<YOUR_PASSWORD>';
+GRANT ALL PRIVILEGES ON onchain_mining_conquest.* TO 'omc'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+然后配置连接（可放在 `backend/.env`，参考 `backend/.env.example`；或启动前设置环境变量）：
 
 ```bash
-export DATABASE_URL='mysql+pymysql://user:pass@127.0.0.1:3306/onchain_mining_conquest?charset=utf8mb4'
+export DATABASE_URL='mysql+pymysql://omc:<YOUR_PASSWORD>@127.0.0.1:3306/onchain_mining_conquest?charset=utf8mb4'
 ```
+
+如果你坚持使用 `root` 账号：请确保 `root` 不是 `auth_socket` 认证（否则会报 `1698 Access denied`）。具体操作见 [backend/README.md](backend/README.md)。
 
 ## 说明
 
